@@ -13,7 +13,7 @@ az account set --subscription 4d5f5be2-3e19-45b2-99d3-cddcdb3b2e37
 | Component | Resource | RG | URL |
 |---|---|---|---|
 | Frontend (PWA) | Static Web App `green-pebble-0bad19b10` | (SWA-managed) | https://green-pebble-0bad19b10.1.azurestaticapps.net |
-| API (.NET 9) | App Service `hilton-meal-planner-api` (**Windows**, dotnet:9) | `meal-planner-rg` | https://hilton-meal-planner-api.azurewebsites.net |
+| API (.NET 10) | App Service `hilton-meal-planner-api` (**Linux**, DOTNETCORE:10.0) | `meal-planner-rg` | https://hilton-meal-planner-api.azurewebsites.net |
 | Data | SQLite file on App Service **persistent** storage (`/home/data/mealplanner.db`) | `meal-planner-rg` | — |
 
 ### Storage / persistence (verified 2026-06-14)
@@ -34,23 +34,30 @@ Two consequences worth remembering:
 - **SQLite WAL mode breaks on `/home`** (WAL uses mmap, which fails over
   SMB). `Program.cs` forces `PRAGMA journal_mode=DELETE;` on startup to
   avoid this. Don't switch it back to WAL.
-- **There are no backups.** Persistent ≠ backed up. A bad migration,
-  file corruption, or deleting the plan loses everything. A periodic
-  copy of `mealplanner.db` to Blob storage is the obvious next step
-  (not yet done).
+- **There are no scheduled backups.** Persistent ≠ backed up. A bad
+  migration, file corruption, or deleting the app loses everything. The
+  only copies are the ones taken when the app moved hosts (see below).
 
-App Service Plan: **F1 Free** (`meal-planner-free-plan`, Windows), 1
-instance. Moved off the paid B1 Basic (~$13/mo) on 2026-07-16 to the free
-tier. `httpsOnly` is off. **Always On is unavailable on F1** — the app
-cold-starts after ~20 min idle (Kudu/SCM can be slow to wake). F1 also
-caps CPU at 60 min/day and storage at 1 GB, which is comfortably within
-this app's usage.
+App Service Plan: **B1 Basic, Linux** (`planner-linux-b1` in
+`meal-planner-rg`, about $13/month), 1 instance, **Always On enabled**.
+It is shared with the theater planner (`hilton-theater-planner`), so the
+one plan pays for Always On on both. `httpsOnly` is off.
 
-> Note: Azure App Service on **Linux** has no free tier (B1 is the floor),
-> which is why the free-tier move required switching the app to a
-> **Windows** plan. The app can't change OS in place, so it was deleted
-> and recreated under the same name (hostname preserved); the SQLite DB
-> was backed up from `/home/data` and restored onto the new instance.
+History: the API was on Linux B1, moved to a free Windows F1 plan on
+2026-07-16 to save the $13, and moved back to Linux B1 on 2026-11-29
+for Always On, which F1 doesn't offer. App Service
+can't change an app's OS in place, so each move deleted the app and
+recreated it under the same name (hostname, and so the frontend's
+`VITE_API_URL`, preserved), restoring `/home/data` through Kudu's zip API.
+The data as it stood just before the November move is in
+`theaterplannerbackups/backups/linux-cutover/`. The move also needed
+.NET 10: Linux App Service no longer offers .NET 9.
+
+A recreated app gets a new publish profile, so the
+`AZURE_WEBAPP_PUBLISH_PROFILE` repository secret must be replaced (see
+below), and new apps have basic-auth publishing off — turn it on with
+`az resource update --ids <app id>/basicPublishingCredentialsPolicies/scm
+--set properties.allow=true`, or CI's publish-profile deploy is refused.
 
 ## Frontend deploy
 
@@ -69,8 +76,8 @@ runs the tests, then publishes and deploys to App Service using the
 so a schema change ships by merging to `master` — no manual step.
 
 Watch a run: `gh run list --workflow=api-ci.yml` /
-`gh run watch <id>`. Note the API is **F1 Free (no Always On)**, so after
-deploy the first request cold-starts (Kudu/SCM can be slow to wake).
+`gh run watch <id>`. The first request after a deploy still waits for the
+app to restart; after that, Always On keeps it warm.
 
 ### Manual deploy (fallback only — normally unnecessary)
 
